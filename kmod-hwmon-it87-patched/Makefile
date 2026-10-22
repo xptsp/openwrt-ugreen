@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=hwmon-it87-patched
-PKG_VERSION:=2024-09-22
+PKG_VERSION:=20240922
 PKG_RELEASE:=1
 
 # Pulls from shauno8's IT8613E-patched driver repository
