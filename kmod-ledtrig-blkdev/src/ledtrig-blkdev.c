@@ -6,13 +6,15 @@
 #include <linux/leds.h>
 #include <linux/blkdev.h>
 #include <linux/blk-mq.h>
-#include <linux/kprobes.h>
+#include <linux/tracepoint.h>
+#include <trace/events/block.h>
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/spinlock.h>
-#include <linux/workqueue.h>
 #include <linux/rculist.h>
 #include <linux/fs.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
 
 #define BLINK_DELAY_MS 30
 
@@ -24,20 +26,11 @@ struct blkdev_trig_entry {
 	struct led_trigger trig;
 };
 
-enum work_action {
-	ACTION_ADD,
-	ACTION_DEL,
-};
-
-struct blkdev_work {
-	struct work_struct work;
-	enum work_action action;
-	char disk_name[DISK_NAME_LEN];
-};
-
 static LIST_HEAD(trig_list);
 static DEFINE_SPINLOCK(trig_lock);
-static struct workqueue_struct *blkdev_wq;
+static DEFINE_MUTEX(reg_mutex);
+static struct kobject *blkdev_kobj;
+static struct tracepoint *tp_rq_complete;
 
 static void blkdev_entry_free_rcu(struct rcu_head *rcu)
 {
@@ -47,7 +40,6 @@ static void blkdev_entry_free_rcu(struct rcu_head *rcu)
 
 static bool is_whole_disk(const char *name)
 {
-	/* Ignore partitions like sda1 or nvme0n1p1 */
 	size_t len = strlen(name);
 	if (len == 0)
 		return false;
@@ -68,95 +60,87 @@ static bool is_whole_disk(const char *name)
 	return false;
 }
 
-static void blkdev_work_handler(struct work_struct *w)
+static int add_disk_trigger(const char *name)
 {
-	struct blkdev_work *bw = container_of(w, struct blkdev_work, work);
-	struct blkdev_trig_entry *entry, *tmp;
+	struct blkdev_trig_entry *entry;
 	unsigned long flags;
-	bool exists = false;
+	int ret = 0;
 
-	if (!is_whole_disk(bw->disk_name))
-		goto out;
+	if (!is_whole_disk(name))
+		return -EINVAL;
 
-	if (bw->action == ACTION_ADD) {
-		spin_lock_irqsave(&trig_lock, flags);
-		list_for_each_entry(entry, &trig_list, list) {
-			if (strcmp(entry->disk_name, bw->disk_name) == 0) {
-				exists = true;
-				break;
-			}
-		}
-		spin_unlock_irqrestore(&trig_lock, flags);
+	mutex_lock(&reg_mutex);
 
-		if (exists)
-			goto out;
-
-		entry = kzalloc(sizeof(*entry), GFP_KERNEL);
-		if (!entry)
-			goto out;
-
-		strscpy(entry->disk_name, bw->disk_name, DISK_NAME_LEN);
-		snprintf(entry->trig_name, sizeof(entry->trig_name), "blkdev-%s", bw->disk_name);
-		entry->trig.name = entry->trig_name;
-
-		if (led_trigger_register(&entry->trig) == 0) {
-			spin_lock_irqsave(&trig_lock, flags);
-			list_add_tail_rcu(&entry->list, &trig_list);
+	spin_lock_irqsave(&trig_lock, flags);
+	list_for_each_entry(entry, &trig_list, list) {
+		if (strcmp(entry->disk_name, name) == 0) {
 			spin_unlock_irqrestore(&trig_lock, flags);
-			pr_info("ledtrig-blkdev: registered trigger %s\n", entry->trig_name);
-		} else {
-			kfree(entry);
+			goto out;
 		}
-	} else if (bw->action == ACTION_DEL) {
-		struct blkdev_trig_entry *to_remove = NULL;
+	}
+	spin_unlock_irqrestore(&trig_lock, flags);
 
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	strscpy(entry->disk_name, name, DISK_NAME_LEN);
+	snprintf(entry->trig_name, sizeof(entry->trig_name), "blkdev-%s", name);
+	entry->trig.name = entry->trig_name;
+
+	ret = led_trigger_register(&entry->trig);
+	if (ret == 0) {
 		spin_lock_irqsave(&trig_lock, flags);
-		list_for_each_entry_safe(entry, tmp, &trig_list, list) {
-			if (strcmp(entry->disk_name, bw->disk_name) == 0) {
-				list_del_rcu(&entry->list);
-				to_remove = entry;
-				break;
-			}
-		}
+		list_add_tail_rcu(&entry->list, &trig_list);
 		spin_unlock_irqrestore(&trig_lock, flags);
-
-		if (to_remove) {
-			pr_info("ledtrig-blkdev: unregistering trigger %s\n", to_remove->trig_name);
-			led_trigger_unregister(&to_remove->trig);
-			call_rcu(&to_remove->rcu, blkdev_entry_free_rcu);
-		}
+		pr_info("ledtrig-blkdev: registered trigger %s\n", entry->trig_name);
+	} else {
+		kfree(entry);
 	}
 
 out:
-	kfree(bw);
+	mutex_unlock(&reg_mutex);
+	return ret;
 }
 
-static void queue_disk_event(const char *name, enum work_action action)
+static int del_disk_trigger(const char *name)
 {
-	struct blkdev_work *bw;
+	struct blkdev_trig_entry *entry, *tmp, *to_remove = NULL;
+	unsigned long flags;
 
-	if (!blkdev_wq || !name || !is_whole_disk(name))
-		return;
+	mutex_lock(&reg_mutex);
 
-	bw = kmalloc(sizeof(*bw), GFP_ATOMIC);
-	if (!bw)
-		return;
+	spin_lock_irqsave(&trig_lock, flags);
+	list_for_each_entry_safe(entry, tmp, &trig_list, list) {
+		if (strcmp(entry->disk_name, name) == 0) {
+			list_del_rcu(&entry->list);
+			to_remove = entry;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&trig_lock, flags);
 
-	INIT_WORK(&bw->work, blkdev_work_handler);
-	bw->action = action;
-	strscpy(bw->disk_name, name, DISK_NAME_LEN);
-	queue_work(blkdev_wq, &bw->work);
+	if (to_remove) {
+		pr_info("ledtrig-blkdev: unregistering trigger %s\n", to_remove->trig_name);
+		led_trigger_unregister(&to_remove->trig);
+		call_rcu(&to_remove->rcu, blkdev_entry_free_rcu);
+	}
+
+	mutex_unlock(&reg_mutex);
+	return 0;
 }
 
-/* Kprobe 1: Flash LED on I/O completion */
-static int handler_io_done(struct kprobe *p, struct pt_regs *regs)
+/* Tracepoint callback for block_rq_complete(struct request *rq, blk_status_t error, unsigned int nr_bytes) */
+static void probe_block_rq_complete(void *ignore, struct request *rq,
+				    blk_status_t error, unsigned int nr_bytes)
 {
-	struct request *rq = (struct request *)regs_get_kernel_argument(regs, 0);
 	struct gendisk *disk;
 	struct blkdev_trig_entry *entry;
 
 	if (!rq || !rq->q || !rq->q->disk)
-		return 0;
+		return;
 
 	disk = rq->q->disk;
 
@@ -168,48 +152,46 @@ static int handler_io_done(struct kprobe *p, struct pt_regs *regs)
 		}
 	}
 	rcu_read_unlock();
-
-	return 0;
 }
 
-/* Kprobe 2: Detect hot-added disks */
-static int handler_add_disk(struct kprobe *p, struct pt_regs *regs)
+static void lookup_tracepoint(struct tracepoint *tp, void *priv)
 {
-	struct gendisk *disk = (struct gendisk *)regs_get_kernel_argument(regs, 1);
-
-	if (disk)
-		queue_disk_event(disk->disk_name, ACTION_ADD);
-
-	return 0;
+	if (strcmp(tp->name, "block_rq_complete") == 0)
+		tp_rq_complete = tp;
 }
 
-/* Kprobe 3: Detect removed disks */
-static int handler_del_gendisk(struct kprobe *p, struct pt_regs *regs)
+/* Sysfs interface: /sys/kernel/ledtrig_blkdev/{add,remove} */
+static ssize_t add_store(struct kobject *kobj, struct kobj_attribute *attr,
+			 const char *buf, size_t count)
 {
-	struct gendisk *disk = (struct gendisk *)regs_get_kernel_argument(regs, 0);
-
-	if (disk)
-		queue_disk_event(disk->disk_name, ACTION_DEL);
-
-	return 0;
+	char name[DISK_NAME_LEN];
+	strscpy(name, buf, sizeof(name));
+	strim(name);
+	add_disk_trigger(name);
+	return count;
 }
 
-static struct kprobe kp_io = {
-	.symbol_name = "blk_account_io_done",
-	.pre_handler = handler_io_done,
-};
+static ssize_t remove_store(struct kobject *kobj, struct kobj_attribute *attr,
+			    const char *buf, size_t count)
+{
+	char name[DISK_NAME_LEN];
+	strscpy(name, buf, sizeof(name));
+	strim(name);
+	del_disk_trigger(name);
+	return count;
+}
 
-static struct kprobe kp_add = {
-	.symbol_name = "device_add_disk",
-	.pre_handler = handler_add_disk,
-};
+static struct kobj_attribute add_attr = __ATTR_WO(add);
+static struct kobj_attribute remove_attr = __ATTR_WO(remove);
 
-static struct kprobe kp_del = {
-	.symbol_name = "del_gendisk",
-	.pre_handler = handler_del_gendisk,
+static struct attribute *blkdev_attrs[] = {
+	&add_attr.attr,
+	&remove_attr.attr,
+	NULL,
 };
+ATTRIBUTE_GROUPS(blkdev);
 
-/* Scan /sys/class/block at startup for already-attached drives */
+/* Scan /sys/class/block at startup */
 struct scan_ctx {
 	struct dir_context ctx;
 };
@@ -226,7 +208,7 @@ static bool scan_block_actor(struct dir_context *ctx, const char *name, int name
 	disk_name[namelen] = '\0';
 
 	if (is_whole_disk(disk_name))
-		queue_disk_event(disk_name, ACTION_ADD);
+		add_disk_trigger(disk_name);
 
 	return true;
 }
@@ -249,39 +231,33 @@ static int __init ledtrig_blkdev_init(void)
 {
 	int ret;
 
-	blkdev_wq = alloc_ordered_workqueue("ledtrig_blkdev_wq", 0);
-	if (!blkdev_wq)
+	for_each_kernel_tracepoint(lookup_tracepoint, NULL);
+	if (!tp_rq_complete) {
+		pr_err("ledtrig-blkdev: tracepoint block_rq_complete not found\n");
+		return -ENOENT;
+	}
+
+	blkdev_kobj = kobject_create_and_add("ledtrig_blkdev", kernel_kobj);
+	if (!blkdev_kobj)
 		return -ENOMEM;
 
-	ret = register_kprobe(&kp_io);
-	if (ret < 0) {
-		pr_err("ledtrig-blkdev: failed to register kp_io: %d\n", ret);
-		goto err_wq;
+	ret = sysfs_create_groups(blkdev_kobj, blkdev_groups);
+	if (ret) {
+		kobject_put(blkdev_kobj);
+		return ret;
 	}
 
-	ret = register_kprobe(&kp_add);
-	if (ret < 0) {
-		pr_err("ledtrig-blkdev: failed to register kp_add: %d\n", ret);
-		goto err_io;
-	}
-
-	ret = register_kprobe(&kp_del);
-	if (ret < 0) {
-		pr_err("ledtrig-blkdev: failed to register kp_del: %d\n", ret);
-		goto err_add;
+	ret = tracepoint_probe_register(tp_rq_complete, probe_block_rq_complete, NULL);
+	if (ret) {
+		pr_err("ledtrig-blkdev: failed to register tracepoint: %d\n", ret);
+		sysfs_remove_groups(blkdev_kobj, blkdev_groups);
+		kobject_put(blkdev_kobj);
+		return ret;
 	}
 
 	scan_existing_disks();
-	pr_info("ledtrig-blkdev: dynamic block LED trigger loaded\n");
+	pr_info("ledtrig-blkdev: loaded using block_rq_complete tracepoint\n");
 	return 0;
-
-err_add:
-	unregister_kprobe(&kp_add);
-err_io:
-	unregister_kprobe(&kp_io);
-err_wq:
-	destroy_workqueue(blkdev_wq);
-	return ret;
 }
 
 static void __exit ledtrig_blkdev_exit(void)
@@ -289,13 +265,13 @@ static void __exit ledtrig_blkdev_exit(void)
 	struct blkdev_trig_entry *entry, *tmp;
 	unsigned long flags;
 
-	unregister_kprobe(&kp_del);
-	unregister_kprobe(&kp_add);
-	unregister_kprobe(&kp_io);
+	tracepoint_probe_unregister(tp_rq_complete, probe_block_rq_complete, NULL);
+	tracepoint_synchronize_unregister();
 
-	flush_workqueue(blkdev_wq);
-	destroy_workqueue(blkdev_wq);
+	sysfs_remove_groups(blkdev_kobj, blkdev_groups);
+	kobject_put(blkdev_kobj);
 
+	mutex_lock(&reg_mutex);
 	spin_lock_irqsave(&trig_lock, flags);
 	list_for_each_entry_safe(entry, tmp, &trig_list, list) {
 		list_del_rcu(&entry->list);
@@ -306,6 +282,7 @@ static void __exit ledtrig_blkdev_exit(void)
 		spin_lock_irqsave(&trig_lock, flags);
 	}
 	spin_unlock_irqrestore(&trig_lock, flags);
+	mutex_unlock(&reg_mutex);
 
 	pr_info("ledtrig-blkdev: unloaded\n");
 }
@@ -315,4 +292,4 @@ module_exit(ledtrig_blkdev_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("OpenWrt Custom");
-MODULE_DESCRIPTION("Dynamic per-block-device LED trigger with hotplug support");
+MODULE_DESCRIPTION("Dynamic per-block-device LED trigger using block tracepoints");

@@ -1,24 +1,28 @@
 #!/bin/sh
 
-# Only act on whole disks (ignore partitions like sda1 or nvme0n1p1)
 case "$DEVNAME" in
     sd[a-z]|sd[a-z][a-z]|nvme[0-9]n[0-9]|nvme[0-9][0-9]n[0-9]) ;;
     *) exit 0 ;;
 esac
 
 case "$ACTION" in
-    add|remove) ;;
-    *) exit 0 ;;
+    add)
+        echo "$DEVNAME" > /sys/kernel/ledtrig_blkdev/add 2>/dev/null
+        ;;
+    remove)
+        echo "$DEVNAME" > /sys/kernel/ledtrig_blkdev/remove 2>/dev/null
+        ;;
+    *)
+        exit 0
+        ;;
 esac
 
 LOCKDIR="/tmp/ledtrig-blkdev.lock"
-
-# Atomic lock: if a restart is already scheduled, exit immediately
 mkdir "$LOCKDIR" 2>/dev/null || exit 0
 
-# Background the debounce timer so procd doesn't block other hotplug events
 (
     trap 'rmdir "$LOCKDIR" 2>/dev/null' EXIT
     sleep 1
     /etc/init.d/led restart
+    [ -x /usr/libexec/ledtrig-blkdev-color.sh ] && /usr/libexec/ledtrig-blkdev-color.sh
 ) >/dev/null 2>&1 &
